@@ -1,0 +1,6 @@
+{
+  "name": "SANAN AI",
+  "description": "مساعدك الصوتي الشخصي بالذكاء الاصطناعي بلهجة سورية ودودة مع تصميم مظلم مستقبلي وتشغيل محلي أولاً",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
