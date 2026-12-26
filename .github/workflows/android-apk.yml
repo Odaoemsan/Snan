@@ -1,10 +1,9 @@
-
-name: Build SANAN APK
+name: Build APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
 
 permissions:
   contents: read
@@ -13,42 +12,52 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      # يعمل سواء رفعت ملف ZIP كما هو، أو رفعت ملفات المشروع مفكوكة
+      - name: Prepare project
+        run: |
+          shopt -s nullglob
+          for z in *.zip; do unzip -q -o "$z" -d unzipped; done
+          SETTINGS=$(find . -name settings.gradle.kts -print -quit)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::لم أجد المشروع. ارفع ملف ZIP إلى المستودع."
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          # ملف Firebase اختياري: ارفعه بجانب ملف ZIP لتشغيل محادثة Gemini
+          if [ -f google-services.json ] && [ "$DIR" != "." ]; then cp google-services.json "$DIR/app/"; fi
+          if [ -f google-services.json ] && [ "$DIR" = "." ]; then cp google-services.json app/; fi
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK
+      - name: Install Android SDK 36
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 
       - name: Create debug signing key
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
+          [ -f debug.keystore ] || keytool -genkeypair -keystore debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
 
       - name: Build APK
-        run: gradle --no-daemon :app:assembleDebug
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle --no-daemon --no-configuration-cache --stacktrace :app:assembleDebug
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: SANAN-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 14
+          name: SANAN-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
