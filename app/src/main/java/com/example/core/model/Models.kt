@@ -106,6 +106,7 @@ data class SystemStatus(
     val notificationListenerEnabled: Boolean = false,
     val accessibilityEnabled: Boolean = false,
     val batteryOptIgnored: Boolean = false,
+    val overlayGranted: Boolean = false,
     val writeSettingsGranted: Boolean = false,
     val dndPolicyGranted: Boolean = false,
     val isOnline: Boolean = false,

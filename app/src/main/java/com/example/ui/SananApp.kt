@@ -295,6 +295,7 @@ fun SananApp(viewModel: SananViewModel) {
                             onToggleOfflineOnly = viewModel::setOfflineOnlyMode,
                             onToggleMic = viewModel::setMicEnabled,
                             onToggleWakeWord = viewModel::setWakeWordEnabled,
+                            onOpenOverlaySettings = viewModel::openOverlaySettings,
                             onToggleFgs = viewModel::toggleForegroundService,
                             onToggleTts = viewModel::setTtsEnabled,
                             onPitchChange = viewModel::setTtsPitch,

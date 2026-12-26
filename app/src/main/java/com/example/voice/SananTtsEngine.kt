@@ -116,7 +116,9 @@ class SananTtsEngine(context: Context) : TextToSpeech.OnInitListener {
         if (!_isReady.value || text.isBlank()) return
         val cleaned = sanitizeForSpeech(text)
         if (cleaned.isBlank()) return
-        tts?.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        val queued = tts?.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+        // Mark as speaking right away so the background loop does not record our own voice.
+        if (queued == TextToSpeech.SUCCESS) _isSpeaking.value = true
     }
 
     fun stop() {

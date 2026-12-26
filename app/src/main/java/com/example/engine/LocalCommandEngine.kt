@@ -46,6 +46,18 @@ class LocalCommandEngine(
     private val contactWorkflow: ContactWorkflowManager
 ) {
 
+    /** Privacy switches only. Unlike [tryHandle] this never touches the device. */
+    fun tryPrivacyCommand(rawInput: String): LocalCommandResult? {
+        val norm = normalize(rawInput.trim())
+        return when {
+            norm.contains("طفي الميكروفون") || norm.contains("اقفل الميكروفون") || norm.contains("وقف المايك") ->
+                LocalCommandResult.DisableMic
+            norm.contains("وضع عدم الاتصال") || norm.contains("فعل الاوفلاين") || norm.contains("بدون انترنت") ->
+                LocalCommandResult.EnableOfflineMode
+            else -> null
+        }
+    }
+
     fun tryHandle(rawInput: String): LocalCommandResult {
         val text = rawInput.trim()
         val norm = normalize(text)

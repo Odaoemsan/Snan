@@ -41,7 +41,10 @@ class LocalWakeWordEngine : WakeWordDetector {
 
     override fun containsWakeWord(transcript: String): Boolean {
         val normalized = normalizeArabic(transcript)
-        return wakePatterns.any { pattern -> normalized.contains(normalizeArabic(pattern)) }
+        return wakePatterns.any { pattern ->
+            val word = Regex.escape(normalizeArabic(pattern))
+            Regex("(^|[\\s،,.!؟?])$word($|[\\s،,.!؟?])").containsMatchIn(normalized)
+        }
     }
 
     override fun stripWakeWord(transcript: String): String {
@@ -71,11 +74,15 @@ class LocalWakeWordEngine : WakeWordDetector {
  */
 class ArabicSpeechRecognizerManager(
     context: Context,
-    private val onResult: (String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onResult: (List<String>) -> Unit,
+    private val onError: (Int, String) -> Unit
 ) {
     private val appContext = context.applicationContext
     private var recognizer: SpeechRecognizer? = null
+
+    /** True from startListening until a result, an error or a stop. */
+    var isBusy = false
+        private set
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -91,13 +98,14 @@ class ArabicSpeechRecognizerManager(
 
     fun startListening(preferOffline: Boolean) {
         if (!isAvailable) {
-            onError("خدمة التعرف على الصوت غير متوفرة على هذا الجهاز حالياً.")
+            onError(SpeechRecognizer.ERROR_CLIENT, "خدمة التعرف على الصوت غير متوفرة على هذا الجهاز حالياً.")
             return
         }
         stopListening()
 
         val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
         recognizer = sr
+        isBusy = true
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 _isListening.value = true
@@ -119,6 +127,7 @@ class ArabicSpeechRecognizerManager(
             }
 
             override fun onError(error: Int) {
+                isBusy = false
                 _isListening.value = false
                 _rmsLevel.value = 0f
                 val message = when (error) {
@@ -130,19 +139,20 @@ class ArabicSpeechRecognizerManager(
                         "التعرف السحابي يحتاج إنترنت؛ فيكي تحمّلي حزمة العربية دون اتصال من إعدادات الجهاز."
                     else -> "تعذر التعرف على الكلام (رمز $error)."
                 }
-                onError(message)
+                onError(error, message)
             }
 
             override fun onResults(results: Bundle?) {
+                isBusy = false
                 _isListening.value = false
                 _rmsLevel.value = 0f
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull()?.trim().orEmpty()
+                val alternatives = matches.orEmpty().map { it.trim() }.filter { it.isNotBlank() }.distinct()
                 _partialText.value = ""
-                if (text.isNotBlank()) {
-                    onResult(text)
+                if (alternatives.isNotEmpty()) {
+                    onResult(alternatives)
                 } else {
-                    onError("ما وصلني نص واضح، ممكن تعيدي؟")
+                    onError(SpeechRecognizer.ERROR_NO_MATCH, "ما وصلني نص واضح، ممكن تعيدي؟")
                 }
             }
 
@@ -163,8 +173,9 @@ class ArabicSpeechRecognizerManager(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
         }
         runCatching { sr.startListening(intent) }.onFailure {
+            isBusy = false
             _isListening.value = false
-            onError("ما قدرنا نبدأ الميكروفون على هذا الجهاز.")
+            onError(SpeechRecognizer.ERROR_CLIENT, "ما قدرنا نبدأ الميكروفون على هذا الجهاز.")
         }
     }
 
@@ -174,6 +185,7 @@ class ArabicSpeechRecognizerManager(
             recognizer?.destroy()
         }
         recognizer = null
+        isBusy = false
         _isListening.value = false
         _rmsLevel.value = 0f
     }

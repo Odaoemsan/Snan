@@ -15,6 +15,10 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.SananApplication
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Persistent foreground service (foregroundServiceType="microphone") with clean PARTIAL_WAKE_LOCK
@@ -33,6 +37,13 @@ class SananForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 releaseWakeLock()
+                controller.stopBackgroundListening()
+                // Remember the choice so opening the app does not restart listening.
+                CoroutineScope(Dispatchers.IO).launch {
+                    val prefs = (application as SananApplication).container.preferencesRepository
+                    prefs.setForegroundServiceEnabled(false)
+                    prefs.setWakeWordEnabled(false)
+                }
                 ServiceStateBus.setRunning(false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -42,39 +53,47 @@ class SananForegroundService : Service() {
                 releaseWakeLock()
                 ServiceStateBus.setPaused(true)
                 updateNotification(isPaused = true, isListening = false)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_RESUME -> {
                 acquireWakeLock()
                 ServiceStateBus.setPaused(false)
                 updateNotification(isPaused = false, isListening = false)
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_SET_LISTENING -> {
                 val listening = intent.getBooleanExtra(EXTRA_IS_LISTENING, false)
                 ServiceStateBus.setMicCapturing(listening)
                 updateNotification(isPaused = ServiceStateBus.isPaused.value, isListening = listening)
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
 
         val notification = buildNotification(isPaused = false, isListening = false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        // Android refuses a microphone service that is not started from a visible screen.
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.isSuccess
+        if (!started) {
+            stopSelf()
+            return START_NOT_STICKY
         }
         acquireWakeLock()
         ServiceStateBus.setRunning(true)
         ServiceStateBus.setPaused(false)
-        return START_STICKY
+        controller.startBackgroundListening()
+        return START_NOT_STICKY
     }
 
+    private val controller
+        get() = (application as SananApplication).container.controller
+
     override fun onDestroy() {
+        controller.stopBackgroundListening()
         releaseWakeLock()
         ServiceStateBus.setRunning(false)
         super.onDestroy()
@@ -87,7 +106,7 @@ class SananForegroundService : Service() {
         val pm = getSystemService(PowerManager::class.java) ?: return
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SANAN::VoiceStandbyWakeLock").apply {
             setReferenceCounted(false)
-            acquire(60 * 60 * 1000L) // Safe 1-hour cap renewed on resume
+            acquire(12 * 60 * 60 * 1000L) // Capped; released on pause and stop
         }
     }
 
@@ -159,7 +178,7 @@ class SananForegroundService : Service() {
         val text = when {
             isPaused -> getString(R.string.fgs_text_paused)
             isListening -> getString(R.string.fgs_text_listening)
-            else -> "اضغطي للتحدث مع سنان حتى والشاشة مقفلة"
+            else -> getString(R.string.fgs_text_standby)
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -201,6 +220,7 @@ class SananForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            if (!ServiceStateBus.isRunning.value) return
             val intent = Intent(context, SananForegroundService::class.java).apply {
                 action = ACTION_STOP
             }

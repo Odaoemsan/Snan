@@ -27,12 +27,9 @@ class MainActivity : ComponentActivity() {
         // CRITICAL: Configure App Check with launch intent BEFORE Compose UI, ViewModels, or Firebase calls.
         configureAppCheck(this, intent)
 
-        // Enable showing over the lock screen and turning the screen on when woken by voice service
-        enableLockScreenDisplay()
-
         enableEdgeToEdge()
 
-        appContainer = AppContainer(applicationContext)
+        appContainer = (application as SananApplication).container
         viewModel = ViewModelProvider(
             this,
             object : ViewModelProvider.Factory {
@@ -58,9 +55,30 @@ class MainActivity : ComponentActivity() {
         handleWakeIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        appContainer.controller.isUiVisible = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.restoreBackgroundListening()
+    }
+
+    override fun onStop() {
+        appContainer.controller.isUiVisible = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(false)
+            setTurnScreenOn(false)
+        }
+        super.onStop()
+    }
+
     private fun handleWakeIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(SananForegroundService.EXTRA_WAKE_VOICE, false) == true) {
             intent.removeExtra(SananForegroundService.EXTRA_WAKE_VOICE)
+            // Only a wake request may appear over the lock screen, never a normal launch.
+            enableLockScreenDisplay()
             viewModel.triggerLockScreenWakeListen()
         }
     }

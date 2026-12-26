@@ -1,6 +1,7 @@
 package com.example.core
 
 import android.content.Context
+import com.example.assistant.AssistantController
 import com.example.core.data.local.PreferencesRepository
 import com.example.core.data.local.SananDatabase
 import com.example.core.data.repository.AiAssistantRepository
@@ -19,6 +20,8 @@ import com.example.voice.WakeWordDetector
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+
+    val controller: AssistantController by lazy { AssistantController(appContext, this) }
 
     val database: SananDatabase by lazy { SananDatabase.getInstance(appContext) }
     val repository: SananRepository by lazy { SananRepository(database.sananDao()) }

@@ -4,9 +4,9 @@
     <string name="accessibility_service_description">يسمح لتطبيق SANAN AI بقراءة محتوى الشاشة الحالية أو تنفيذ إجراءات تنقل (مثل الرجوع أو الرئيسية أو فتح الإشعارات) فقط عندما يطلب المستخدم ذلك صراحةً. لا يتم تخزين أو إرسال أي بيانات دون موافقتك.</string>
     <string name="notification_listener_label">سنان لقراءة الإشعارات</string>
     <string name="fgs_channel_name">خدمة سنان في الخلفية</string>
-    <string name="fgs_channel_description">إشعار مستمر يوضح حالة الميكروفون والاستماع المحلي لكلمة النداء يا سنان.</string>
+    <string name="fgs_channel_description">إشعار مستمر يوضح حالة الميكروفون والاستماع لكلمة النداء يا سنان.</string>
     <string name="fgs_title_standby">سنان جاهزة للاستماع</string>
-    <string name="fgs_text_standby">الاستماع المحلي لكلمة النداء «يا سنان» نشط</string>
+    <string name="fgs_text_standby">بانتظار كلمة النداء «يا سنان»</string>
     <string name="fgs_title_listening">الميكروفون نشط الآن</string>
     <string name="fgs_text_listening">سنان عم تسمعك هلأ</string>
     <string name="fgs_title_paused">الاستماع متوقف مؤقتاً</string>

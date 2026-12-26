@@ -66,6 +66,7 @@ fun PrivacyScreen(
     onToggleOfflineOnly: (Boolean) -> Unit,
     onToggleMic: (Boolean) -> Unit,
     onToggleWakeWord: (Boolean) -> Unit,
+    onOpenOverlaySettings: () -> Unit,
     onToggleFgs: (Boolean) -> Unit,
     onToggleTts: (Boolean) -> Unit,
     onPitchChange: (Float) -> Unit,
@@ -118,7 +119,7 @@ fun PrivacyScreen(
                     )
                     PrivacyToggleRow(
                         title = "الاستماع لكلمة النداء «يا سنان»",
-                        subtitle = "رصد محلي داخل الجلسة النشطة (لا يعمل كشريحة DSP والشاشة مطفأة)",
+                        subtitle = "يستمع بالخلفية ولا ينفّذ إلا ما يبدأ بـ «يا سنان»",
                         checked = prefs.wakeWordEnabled,
                         onCheckedChange = onToggleWakeWord,
                         tag = "wake_word_switch"
@@ -186,7 +187,7 @@ fun PrivacyScreen(
 
         // 3. Full Permissions Setup Matrix
         item {
-            SectionHeader("لوحة تفعيل الصلاحيات الكاملة (8/8)", Icons.Rounded.Settings, LuminousCyan)
+            SectionHeader("لوحة تفعيل الصلاحيات الكاملة (9)", Icons.Rounded.Settings, LuminousCyan)
             Spacer(Modifier.height(10.dp))
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -201,6 +202,7 @@ fun PrivacyScreen(
                     PermissionRow("تجاهل تحسين البطارية (للخلفية والشاشة مقفلة)", status.batteryOptIgnored, "سماح", onRequestIgnoreBatteryOpt)
                     PermissionRow("تعديل إعدادات النظام (للتحكم بالسطوع)", status.writeSettingsGranted, "تفعيل", onOpenWriteSettings)
                     PermissionRow("سياسة عدم الإزعاج (للصامت الكامل)", status.dndPolicyGranted, "تفعيل", onOpenDndSettings)
+                    PermissionRow("الظهور فوق التطبيقات (لفتحها من الخلفية)", status.overlayGranted, "تفعيل", onOpenOverlaySettings)
                     PermissionRow("قراءة الإشعارات (NotificationListener)", status.notificationListenerEnabled, "فتح الإعدادات", onOpenNotifListenerSettings)
                     PermissionRow("التحكم الكامل بالشاشة (AccessibilityService)", status.accessibilityEnabled, "فتح الإعدادات", onOpenAccessibilitySettings)
                     OutlinedButton(

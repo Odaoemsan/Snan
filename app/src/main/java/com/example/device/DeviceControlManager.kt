@@ -340,6 +340,14 @@ class DeviceControlManager(private val context: Context) {
         }
     }
 
+    fun openOverlaySettings(): Boolean = runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }.isSuccess
     fun openBluetoothSettings(): Boolean = openSettingsScreen(Settings.ACTION_BLUETOOTH_SETTINGS)
     fun openAccessibilitySettings(): Boolean = openSettingsScreen(Settings.ACTION_ACCESSIBILITY_SETTINGS)
     fun openNotificationListenerSettings(): Boolean = openSettingsScreen(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)

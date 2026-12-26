@@ -17,3 +17,6 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+
+# Firebase config (provided via GitHub secret in CI)
+app/google-services.json

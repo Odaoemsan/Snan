@@ -5,6 +5,7 @@ import com.example.core.model.AiAgentAction
 import com.example.core.model.AiAgentDecision
 import com.example.core.model.ChatMessage
 import com.example.core.model.MessageSender
+import com.example.core.model.ProcessingSource
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -88,6 +89,8 @@ private const val SANAN_AGENT_SYSTEM_PROMPT = """
 - "قديش باقي شحن؟" -> BATTERY_STATUS
 - "قديش الساعة؟" -> TIME_NOW
 - أي سؤال معرفي أو دردشة أو نصيحة أو قصة -> CHAT مع إجابة كاملة لطيفة بلهجة سورية في replyAr.
+
+النص قادم من التعرف على الصوت وقد يحوي أخطاء: استنتجي المقصود من كل الاحتمالات. إذا بقي الأمر غير مفهوم فاختاري CHAT واسألي سؤالاً قصيراً بدل تنفيذ إجراء بالتخمين.
 
 مهم جداً: لا تكتبي Markdown أو نجوم داخل replyAr. أرجعي JSON مطابق للمخطط تماماً.
 """
@@ -194,13 +197,18 @@ class AiAssistantRepository {
      */
     suspend fun decideAgentAction(
         userText: String,
+        alternatives: List<String>,
         recentHistory: List<ChatMessage>,
         deviceContextSummary: String
     ): AiAgentDecision {
         val contextBlock = buildString {
             appendLine("حالة الجهاز الحالية: $deviceContextSummary")
             val recent = recentHistory.takeLast(4)
-                .filter { it.sender == MessageSender.USER || it.sender == MessageSender.SANAN }
+                // Device replies can contain notification or screen text: keep them off the cloud.
+                .filter {
+                    it.sender == MessageSender.USER ||
+                        (it.sender == MessageSender.SANAN && it.source != ProcessingSource.DEVICE_ACTION)
+                }
             if (recent.isNotEmpty()) {
                 appendLine("آخر رسائل المحادثة:")
                 recent.forEach { msg ->
@@ -209,6 +217,9 @@ class AiAssistantRepository {
                 }
             }
             appendLine("أمر أو كلام المستخدم الآن: $userText")
+            if (alternatives.isNotEmpty()) {
+                appendLine("احتمالات أخرى من التعرف الصوتي لنفس الجملة: ${alternatives.joinToString(" | ")}")
+            }
         }
 
         val jsonString = runWithFallback(
