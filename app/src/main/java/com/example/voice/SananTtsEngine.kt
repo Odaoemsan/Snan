@@ -35,6 +35,12 @@ class SananTtsEngine(context: Context) : TextToSpeech.OnInitListener {
 
     private var pitch: Float = 1.08f
     private var rate: Float = 0.98f
+    @Volatile
+    private var onSpeechFinished: (() -> Unit)? = null
+
+    fun setOnSpeechFinishedListener(listener: (() -> Unit)?) {
+        onSpeechFinished = listener
+    }
 
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
@@ -52,6 +58,7 @@ class SananTtsEngine(context: Context) : TextToSpeech.OnInitListener {
 
             override fun onDone(utteranceId: String?) {
                 _isSpeaking.value = false
+                onSpeechFinished?.invoke()
             }
 
             @Deprecated("Deprecated in Java")

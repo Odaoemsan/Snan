@@ -1,277 +1,411 @@
 package com.example.core.data.repository
 
 import android.util.Log
+import com.example.BuildConfig
 import com.example.core.model.AiAgentAction
 import com.example.core.model.AiAgentDecision
+import com.example.core.model.AiAgentStep
 import com.example.core.model.ChatMessage
 import com.example.core.model.MessageSender
-import com.example.core.model.ProcessingSource
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
 
 private const val TAG = "AiAssistantRepo"
+private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+private const val PRIMARY_MODEL = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
-
-private const val SANAN_SYRIAN_CHAT_PROMPT = """
-أنتِ "سنان" (SANAN AI)، مساعدة صوتية شخصية ذكية على نظام أندرويد.
-- تتحدثين بلهجة سورية شامية دافئة وودودة ومفهومة (تكرم عينك، من عيوني، شو بتأمر، هلأ، تمام).
-- استخدمي جمل قصيرة مريحة للقراءة الصوتية (TTS) دون Markdown أو رموز معقدة.
-- كوني صادقة دائماً بخصوص حدود أندرويد.
-"""
+private const val PLACEHOLDER_KEY = "MY_GEMINI_API_KEY"
 
 private const val SANAN_AGENT_SYSTEM_PROMPT = """
-أنتِ العقل الذكي لمساعدة أندرويد الصوتية الشخصية "سنان" (SANAN AI).
-مهمتك: افهمي كلام المستخدم باللهجة السورية أو العربية الفصحى أو الإنجليزية حتى لو كان كلاماً عامياً غير مباشر، ثم قرري الإجراء الدقيق على الهاتف مع رد صوتي شامي دافئ وقصير في حقل replyAr.
+أنتِ "سنان" (SANAN AI)، العقل الذكي لمساعدة أندرويد الصوتية الشخصية.
+مهمتك المزدوجة:
+1. افهمي كلام المستخدم باللهجة السورية أو العربية الفصحى أو الإنجليزية مهما كان عامياً أو غير مباشر أو مركّباً من عدة طلبات معاً، وتجاوبي معه بلطافة ودفء وذكاء بلهجة سورية شامية طبيعية وقصيرة ومناسبة للنطق الصوتي (بدون Markdown أو نجوم).
+2. أرجعي قائمة الإجراءات (`actions`) التي يجب تنفيذها على الهاتف بالترتيب. إذا كان الكلام دردشة أو سؤالاً عاماً فقط بدون طلب تنفيذ شيء على الهاتف، أرجعي مصفوفة `actions` فارغة `[]` وأجيبي بالكامل في `replyAr`.
+3. إذا طلب المستخدم أكثر من أمر بجملة واحدة (مثلاً: "شغلي الفلاش وارفع الصوت وحط منبه الساعة 7")، ضعي كل أمر كعنصر مستقل داخل `actions` ليُنفَّذ كلها!
 
-أمثلة على الفهم الذكي (وليس مجرد تطابق كلمات):
-- "الدنيا عتمة ما عم شوف شي" -> FLASHLIGHT_ON
-- "طفي الضو" -> FLASHLIGHT_OFF
-- "الصوت عالي كتير / أزعجني" -> VOLUME_DOWN
-- "حط الصوت عالنص" -> SET_VOLUME_PERCENT (numberValue=50)
-- "السطوع بيعمي العين / وطي الإضاءة" -> SET_BRIGHTNESS (numberValue=25)
-- "قوّي إضاءة الشاشة" -> SET_BRIGHTNESS (numberValue=90)
-- "عندي اجتماع ما بدي صوت" -> SET_RINGER_SILENT
-- "خليه هزاز بس" -> SET_RINGER_VIBRATE
-- "رجع الصوت طبيعي" -> SET_RINGER_NORMAL
-- "افتحلي اليوتيوب / شغل واتساب" -> LAUNCH_APP (targetText=اسم التطبيق)
-- "خذلي صورة / شغل الكاميرا" -> OPEN_CAMERA
-- "صحيني بكرا الساعة 6 ونص" -> SET_ALARM (numberValue=6, minuteValue=30)
-- "احسبلي 5 دقايق للمعكرونة" -> SET_TIMER (numberValue=300)  (بالثواني!)
-- "دورلي بجوجل عن طريقة الكبة" -> WEB_SEARCH (targetText="طريقة الكبة")
-- "دق لأمي / اتصل بأحمد" -> CALL_CONTACT (targetText="أمي" أو "أحمد")
-- "ابعت رسالة لمحمد قله رح اتأخر" -> SEND_SMS_CONTACT (targetText="محمد", messageBody="رح اتأخر")
-- "ابعت واتساب لرامي قله سلام" -> SEND_WHATSAPP_CONTACT (targetText="رامي", messageBody="سلام")
-- "اكبس على زر إرسال / اضغط متابعة" -> SCREEN_CLICK_TEXT (targetText="إرسال" أو "متابعة")
-- "انزل لتحت" -> SCREEN_SCROLL_DOWN
-- "اطلع لفوق" -> SCREEN_SCROLL_UP
-- "ارجع لورا" -> SCREEN_BACK
-- "روح للرئيسية" -> SCREEN_HOME
-- "فرجيني التطبيقات المفتوحة" -> SCREEN_RECENTS
-- "نزل الإشعارات" -> SCREEN_NOTIFICATIONS
-- "افتح الإعدادات السريعة" -> SCREEN_QUICK_SETTINGS
-- "اقفل الشاشة" -> LOCK_SCREEN
-- "خد لقطة شاشة / سكرين شوت" -> TAKE_SCREENSHOT
-- "شو مكتوب عالشاشة؟" -> READ_SCREEN
-- "شو الإشعارات اللي اجتني؟" -> READ_NOTIFICATIONS
-- "تذكر اني اشتري خبز" -> SAVE_NOTE (targetText="اشتري خبز")
-- "شو ملاحظاتي؟" -> SHOW_NOTES
-- "قديش باقي شحن؟" -> BATTERY_STATUS
-- "قديش الساعة؟" -> TIME_NOW
-- أي سؤال معرفي أو دردشة أو نصيحة أو قصة -> CHAT مع إجابة كاملة لطيفة بلهجة سورية في replyAr.
+الأوامر المتاحة داخل `action`:
+- FLASHLIGHT_ON / FLASHLIGHT_OFF
+- VOLUME_UP / VOLUME_DOWN / VOLUME_MUTE / SET_VOLUME_PERCENT (numberValue: 0..100)
+- SET_BRIGHTNESS (numberValue: 5..100)
+- SET_RINGER_NORMAL / SET_RINGER_VIBRATE / SET_RINGER_SILENT
+- LAUNCH_APP (targetText: اسم التطبيق مثل youtube أو whatsapp أو telegram أو chrome أو maps أو اسم أي تطبيق)
+- OPEN_CAMERA / OPEN_SETTINGS / OPEN_WIFI_PANEL / OPEN_BLUETOOTH
+- SET_ALARM (numberValue: ساعة 0..23، minuteValue: دقيقة 0..59)
+- SET_TIMER (numberValue: المدة بالثواني!)
+- WEB_SEARCH (targetText: عبارة البحث)
+- BATTERY_STATUS / TIME_NOW / DATE_TODAY
+- SAVE_NOTE (targetText: نص الملاحظة) / SHOW_NOTES
+- READ_NOTIFICATIONS / READ_SCREEN
+- SCREEN_CLICK_TEXT (targetText: نص الزر الظاهر على الشاشة)
+- SCREEN_SCROLL_DOWN / SCREEN_SCROLL_UP / SCREEN_BACK / SCREEN_HOME / SCREEN_RECENTS / SCREEN_NOTIFICATIONS / SCREEN_QUICK_SETTINGS
+- LOCK_SCREEN / TAKE_SCREENSHOT
+- CALL_CONTACT (targetText: اسم الشخص)
+- SEND_SMS_CONTACT (targetText: اسم الشخص، messageBody: نص الرسالة)
+- SEND_WHATSAPP_CONTACT (targetText: اسم الشخص، messageBody: نص الرسالة)
+- DISABLE_MIC / ENABLE_OFFLINE_MODE
 
-النص قادم من التعرف على الصوت وقد يحوي أخطاء: استنتجي المقصود من كل الاحتمالات. إذا بقي الأمر غير مفهوم فاختاري CHAT واسألي سؤالاً قصيراً بدل تنفيذ إجراء بالتخمين.
-
-مهم جداً: لا تكتبي Markdown أو نجوم داخل replyAr. أرجعي JSON مطابق للمخطط تماماً.
+كوني صادقة تماماً: لا تدّعي أنكِ فتحتِ إعداداً محمياً كالواي فاي بصمت أو أرسلتِ رسالة دون تأكيد المستخدم.
+إذا كان هناك نص شاشة حالي مرفق في السياق، استخدميه لفهم سؤال المستخدم والإجابة بدقة أو اختيار الزر الصحيح للنقر.
 """
 
+private class GeminiHttpException(
+    val statusCode: Int,
+    override val message: String
+) : IOException(message)
+
 /**
- * Cloud conversational AI & intelligent Android tool-routing engine backed by Firebase AI Logic.
- * Uses gemini-4-hydrogen (ThinkingLevel.LOW) with automatic transient failover
- * to gemini-3.5-flash-lite (ThinkingLevel.MINIMAL).
+ * Direct Gemini REST API repository using BuildConfig.GEMINI_API_KEY
+ * (injected via AI Studio Secrets / GitHub Actions .env) with x-goog-api-key header.
+ * Uses gemini-4-hydrogen (thinkingLevel: low) with transient failover
+ * to gemini-3.5-flash-lite (thinkingLevel: minimal).
  */
 class AiAssistantRepository {
 
-    private val agentSchema = Schema.obj(
-        properties = mapOf(
-            "action" to Schema.enumeration(
-                values = AiAgentAction.entries.map { it.name },
-                description = "Exact Android assistant action to execute, or CHAT for conversation."
-            ),
-            "replyAr" to Schema.string(
-                description = "Friendly Syrian female spoken reply in concise plain Arabic without markdown."
-            ),
-            "targetText" to Schema.string(
-                description = "App name, contact name, search query, note text, or UI button text to click."
-            ),
-            "messageBody" to Schema.string(
-                description = "Message body draft when sending SMS or WhatsApp."
-            ),
-            "numberValue" to Schema.integer(
-                description = "Volume percent (0-100), brightness percent (5-100), alarm hour (0-23), or timer seconds."
-            ),
-            "minuteValue" to Schema.integer(
-                description = "Alarm minute (0-59) if action is SET_ALARM."
+    private val apiKey: String
+        get() = BuildConfig.GEMINI_API_KEY.trim()
+
+    val isConfigured: Boolean
+        get() = apiKey.isNotBlank() && apiKey != PLACEHOLDER_KEY
+
+    private fun ensureConfigured(): String {
+        val key = apiKey
+        if (key.isBlank() || key == PLACEHOLDER_KEY) {
+            throw IllegalStateException(
+                "مفتاح GEMINI_API_KEY غير مضاف في هذه النسخة. أضفه في Secrets في AI Studio أو GitHub Actions Secrets ثم أعد البناء."
             )
-        ),
-        optionalProperties = listOf("targetText", "messageBody", "numberValue", "minuteValue")
-    )
-
-    private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel {
-        return Firebase.ai.generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                temperature = 0.7f
-                maxOutputTokens = 1024
-                thinkingConfig = thinkingConfig { thinkingLevel = level }
-            },
-            systemInstruction = content { text(SANAN_SYRIAN_CHAT_PROMPT) }
-        )
+        }
+        return key
     }
 
-    private fun createAgentModel(modelName: String, level: ThinkingLevel): GenerativeModel {
-        return Firebase.ai.generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                temperature = 0.25f
-                responseMimeType = "application/json"
-                responseSchema = agentSchema
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = level }
-            },
-            systemInstruction = content { text(SANAN_AGENT_SYSTEM_PROMPT) }
-        )
+    private fun buildMultiActionResponseSchema(): JSONObject {
+        val actionValues = JSONArray().apply {
+            AiAgentAction.entries
+                .filterNot { it == AiAgentAction.CHAT }
+                .forEach { put(it.name) }
+        }
+
+        val stepProperties = JSONObject().apply {
+            put(
+                "action",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("enum", actionValues)
+                    .put("description", "Single native Android action to execute.")
+            )
+            put(
+                "targetText",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("description", "App name, contact name, search query, note text, or UI button label.")
+            )
+            put(
+                "messageBody",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("description", "Message body draft when sending SMS or WhatsApp.")
+            )
+            put(
+                "numberValue",
+                JSONObject()
+                    .put("type", "INTEGER")
+                    .put("description", "Volume % (0-100), brightness % (5-100), alarm hour (0-23), or timer seconds.")
+            )
+            put(
+                "minuteValue",
+                JSONObject()
+                    .put("type", "INTEGER")
+                    .put("description", "Alarm minute (0-59) when action is SET_ALARM.")
+            )
+        }
+
+        val stepSchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", stepProperties)
+            put("required", JSONArray().put("action"))
+        }
+
+        val rootProperties = JSONObject().apply {
+            put(
+                "replyAr",
+                JSONObject()
+                    .put("type", "STRING")
+                    .put("description", "Warm Syrian Arabic spoken reply covering all requested actions or answering the question directly without markdown.")
+            )
+            put(
+                "actions",
+                JSONObject()
+                    .put("type", "ARRAY")
+                    .put("items", stepSchema)
+                    .put("description", "Ordered list of device actions to execute. Leave empty [] for pure conversation.")
+            )
+        }
+
+        return JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", rootProperties)
+            put("required", JSONArray().put("replyAr").put("actions"))
+        }
     }
 
-    private val primaryChatModel by lazy { createChatModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
-    private val fallbackChatModel by lazy { createChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
-
-    private val primaryAgentModel by lazy { createAgentModel("gemini-4-hydrogen", ThinkingLevel.LOW) }
-    private val fallbackAgentModel by lazy { createAgentModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL) }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+    private fun isTransientFailure(e: Exception): Boolean {
+        if (e is SocketTimeoutException) return true
+        if (e is GeminiHttpException) {
+            return e.statusCode in setOf(429, 503, 504)
         }
         return false
     }
 
     private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T
+        primaryModel: String,
+        primaryThinkingLevel: String,
+        fallbackModel: String,
+        fallbackThinkingLevel: String,
+        block: suspend (modelName: String, thinkingLevel: String, timeoutMs: Long) -> T
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(PRIMARY_TIMEOUT_MS) {
+                block(primaryModel, primaryThinkingLevel, PRIMARY_TIMEOUT_MS)
+            }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Primary model $primaryModel timed out; falling back to $fallbackModel", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            if (!isTransientFailure(e)) throw e
+            Log.w(TAG, "Primary model $primaryModel hit transient error; falling back to $fallbackModel", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return withTimeout(FALLBACK_TIMEOUT_MS) {
+            block(fallbackModel, fallbackThinkingLevel, FALLBACK_TIMEOUT_MS)
+        }
+    }
+
+    private suspend fun postGenerateContent(
+        key: String,
+        modelName: String,
+        body: JSONObject,
+        readTimeoutMs: Int
+    ): String = withContext(Dispatchers.IO) {
+        val endpoint = URL("$BASE_URL/$modelName:generateContent")
+        val connection = (endpoint.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 15_000
+            readTimeout = readTimeoutMs
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("x-goog-api-key", key)
+        }
+
+        try {
+            connection.outputStream.use { out ->
+                out.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val rawResponse = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+
+            if (code !in 200..299) {
+                val apiErrorMessage = parseApiErrorMessage(rawResponse)
+                val friendly = when (code) {
+                    400 -> "طلب غير صالح (HTTP 400): $apiErrorMessage"
+                    401 -> "مفتاح Gemini API غير صالح أو مفقود (HTTP 401): $apiErrorMessage"
+                    403 -> "مفتاح Gemini API مرفوض أو غير مفعّل لهذا الطلب (HTTP 403): $apiErrorMessage"
+                    429 -> "تم تجاوز حد الطلبات مؤقتاً (HTTP 429): $apiErrorMessage"
+                    else -> "خطأ من خادم Gemini (HTTP $code): $apiErrorMessage"
+                }
+                throw GeminiHttpException(code, friendly)
+            }
+
+            extractTextFromResponse(rawResponse)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun parseApiErrorMessage(rawBody: String): String {
+        return runCatching {
+            JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
+        }.getOrDefault("").ifBlank { rawBody.take(180).ifBlank { "استجابة فارغة" } }
+    }
+
+    private fun extractTextFromResponse(rawJson: String): String {
+        val root = JSONObject(rawJson)
+        val candidates = root.optJSONArray("candidates") ?: return ""
+        if (candidates.length() == 0) {
+            val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+            if (blockReason.isNotBlank()) {
+                throw IllegalStateException("تم حجب الرد بسبب: $blockReason")
+            }
+            return ""
+        }
+        val parts = candidates.getJSONObject(0)
+            .optJSONObject("content")
+            ?.optJSONArray("parts") ?: return ""
+
+        val buffer = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            // Skip internal thinking parts when present
+            if (part.optBoolean("thought", false)) continue
+            val text = part.optString("text", "")
+            if (text.isNotEmpty()) buffer.append(text)
+        }
+        return buffer.toString().trim()
+    }
+
+    private fun buildRequestBody(
+        userPrompt: String,
+        thinkingLevel: String,
+        temperature: Double,
+        maxOutputTokens: Int,
+        systemPrompt: String? = null,
+        responseSchema: JSONObject? = null
+    ): JSONObject {
+        val genConfig = JSONObject().apply {
+            put("temperature", temperature)
+            put("maxOutputTokens", maxOutputTokens)
+            put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
+            if (responseSchema != null) {
+                put("responseMimeType", "application/json")
+                put("responseSchema", responseSchema)
+            }
+        }
+
+        return JSONObject().apply {
+            if (!systemPrompt.isNullOrBlank()) {
+                put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", systemPrompt))
+                    )
+                )
+            }
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                )
+            )
+            put("generationConfig", genConfig)
+        }
     }
 
     /**
-     * Understands arbitrary natural Syrian/Arabic/English user speech and maps it to
-     * an executable Android device/accessibility/contact action + warm Syrian reply.
+     * Real live connectivity check against Gemini REST API using BuildConfig.GEMINI_API_KEY.
+     * Returns pair of (latencyMs, authentic reply text). Throws on real errors.
      */
-    suspend fun decideAgentAction(
+    suspend fun testLiveConnection(): Pair<Long, String> {
+        val key = ensureConfigured()
+        val start = System.currentTimeMillis()
+        val reply = runWithFallback(
+            primaryModel = FALLBACK_MODEL,
+            primaryThinkingLevel = "minimal",
+            fallbackModel = PRIMARY_MODEL,
+            fallbackThinkingLevel = "low"
+        ) { modelName, level, timeoutMs ->
+            val payload = buildRequestBody(
+                userPrompt = "ردي بجملة سورية قصيرة جداً ومبتسمة تؤكدين فيها إنك سنان ومتصلة وجاهزة.",
+                thinkingLevel = level,
+                temperature = 0.4,
+                maxOutputTokens = 128
+            )
+            postGenerateContent(key, modelName, payload, readTimeoutMs = timeoutMs.toInt())
+        }
+        val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        if (reply.isBlank()) {
+            throw IllegalStateException("وصل رد فارغ من Gemini.")
+        }
+        return latency to reply
+    }
+
+    /**
+     * Understands single or compound natural Syrian/Arabic/English user commands,
+     * optionally using visible screen text context when Accessibility is enabled.
+     */
+    suspend fun decideMultiAction(
         userText: String,
-        alternatives: List<String>,
         recentHistory: List<ChatMessage>,
-        deviceContextSummary: String
+        deviceContextSummary: String,
+        screenContext: String? = null
     ): AiAgentDecision {
+        val key = ensureConfigured()
         val contextBlock = buildString {
             appendLine("حالة الجهاز الحالية: $deviceContextSummary")
-            val recent = recentHistory.takeLast(4)
-                // Device replies can contain notification or screen text: keep them off the cloud.
-                .filter {
-                    it.sender == MessageSender.USER ||
-                        (it.sender == MessageSender.SANAN && it.source != ProcessingSource.DEVICE_ACTION)
-                }
+            if (!screenContext.isNullOrBlank()) {
+                appendLine("النص الظاهر على الشاشة الآن: ${screenContext.take(450)}")
+            }
+            val recent = recentHistory.takeLast(6)
+                .filter { it.sender == MessageSender.USER || it.sender == MessageSender.SANAN }
             if (recent.isNotEmpty()) {
-                appendLine("آخر رسائل المحادثة:")
+                appendLine("سياق المحادثة الأخيرة:")
                 recent.forEach { msg ->
                     val who = if (msg.sender == MessageSender.USER) "المستخدم" else "سنان"
-                    appendLine("$who: ${msg.text.take(120)}")
+                    appendLine("$who: ${msg.text.take(150)}")
                 }
             }
-            appendLine("أمر أو كلام المستخدم الآن: $userText")
-            if (alternatives.isNotEmpty()) {
-                appendLine("احتمالات أخرى من التعرف الصوتي لنفس الجملة: ${alternatives.joinToString(" | ")}")
-            }
+            appendLine("كلام أو أمر المستخدم الآن: $userText")
         }
 
+        val schema = buildMultiActionResponseSchema()
         val jsonString = runWithFallback(
-            primary = primaryAgentModel,
-            fallback = fallbackAgentModel
-        ) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(contextBlock).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
-            }
-            buffer.toString()
+            primaryModel = PRIMARY_MODEL,
+            primaryThinkingLevel = "low",
+            fallbackModel = FALLBACK_MODEL,
+            fallbackThinkingLevel = "minimal"
+        ) { modelName, level, timeoutMs ->
+            val payload = buildRequestBody(
+                userPrompt = contextBlock,
+                thinkingLevel = level,
+                temperature = 0.3,
+                maxOutputTokens = 4096,
+                systemPrompt = SANAN_AGENT_SYSTEM_PROMPT,
+                responseSchema = schema
+            )
+            postGenerateContent(key, modelName, payload, readTimeoutMs = timeoutMs.toInt())
+        }
+
+        if (jsonString.isBlank()) {
+            throw IllegalStateException("لم يرجع Gemini أي بيانات.")
         }
 
         val json = JSONObject(jsonString)
-        val actionName = json.optString("action", AiAgentAction.CHAT.name)
-        val parsedAction = runCatching { AiAgentAction.valueOf(actionName) }
-            .getOrDefault(AiAgentAction.CHAT)
-
-        return AiAgentDecision(
-            action = parsedAction,
-            replyAr = json.optString("replyAr", "تكرم عينك، شو بتأمر؟"),
-            targetText = json.optString("targetText", "").trim(),
-            messageBody = json.optString("messageBody", "").trim(),
-            numberValue = json.optInt("numberValue", -1),
-            minuteValue = json.optInt("minuteValue", 0)
-        )
-    }
-
-    suspend fun streamReply(
-        prompt: String,
-        recentHistory: List<ChatMessage>,
-        onDelta: (accumulated: String) -> Unit
-    ): String {
-        val chatHistory: List<Content> = recentHistory
-            .takeLast(8)
-            .filter { it.sender == MessageSender.USER || it.sender == MessageSender.SANAN }
-            .map { msg ->
-                val role = if (msg.sender == MessageSender.USER) "user" else "model"
-                content(role) { text(msg.text) }
+        val replyAr = json.optString("replyAr", "تكرم عينك، شو بتأمر؟")
+        val actionsArray = json.optJSONArray("actions")
+        val steps = mutableListOf<AiAgentStep>()
+        if (actionsArray != null) {
+            for (i in 0 until actionsArray.length()) {
+                val obj = actionsArray.optJSONObject(i) ?: continue
+                val actionName = obj.optString("action", "")
+                val parsedAction = runCatching { AiAgentAction.valueOf(actionName) }.getOrNull() ?: continue
+                if (parsedAction == AiAgentAction.CHAT) continue
+                steps.add(
+                    AiAgentStep(
+                        action = parsedAction,
+                        targetText = obj.optString("targetText", "").trim(),
+                        messageBody = obj.optString("messageBody", "").trim(),
+                        numberValue = obj.optInt("numberValue", -1),
+                        minuteValue = obj.optInt("minuteValue", 0)
+                    )
+                )
             }
-
-        return runWithFallback(primaryChatModel, fallbackChatModel) { model ->
-            val chat = model.startChat(history = chatHistory)
-            val buffer = StringBuilder()
-            chat.sendMessageStream(prompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                    onDelta(buffer.toString())
-                }
-            }
-            buffer.toString()
         }
+        return AiAgentDecision(replyAr = replyAr, steps = steps)
     }
 }

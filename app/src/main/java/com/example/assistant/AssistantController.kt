@@ -13,19 +13,21 @@ import androidx.core.content.ContextCompat
 import com.example.core.AppContainer
 import com.example.core.model.AiAgentAction
 import com.example.core.model.AiAgentDecision
+import com.example.core.model.AiAgentStep
 import com.example.core.model.AssistantPhase
+import com.example.core.model.GeminiConnectionState
 import com.example.core.model.MessageSender
 import com.example.core.model.PendingActionType
 import com.example.core.model.PendingConfirmation
 import com.example.core.model.ProcessingSource
 import com.example.core.model.UserPreferences
+import com.example.device.DeviceControlManager
 import com.example.engine.LocalCommandResult
 import com.example.services.AccessibilityBridge
 import com.example.services.NotificationStore
 import com.example.services.SananForegroundService
 import com.example.services.ServiceStateBus
 import com.example.voice.ArabicSpeechRecognizerManager
-import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +99,15 @@ class AssistantController(
 
     val notice = MutableStateFlow<String?>(null)
 
+    private val _geminiState = MutableStateFlow<GeminiConnectionState>(GeminiConnectionState.Idle)
+    val geminiState: StateFlow<GeminiConnectionState> = _geminiState.asStateFlow()
+
+    private val _continuousConversation = MutableStateFlow(false)
+    val continuousConversation: StateFlow<Boolean> = _continuousConversation.asStateFlow()
+
+    private val _lastActionTimestamp = MutableStateFlow(0L)
+    val lastActionTimestamp: StateFlow<Long> = _lastActionTimestamp.asStateFlow()
+
     /** Set by MainActivity; a visible activity is always allowed to open other screens. */
     var isUiVisible = false
 
@@ -108,6 +119,24 @@ class AssistantController(
     private var sessionStartedAt = 0L
 
     init {
+        container.ttsEngine.setOnSpeechFinishedListener {
+            if (_continuousConversation.value &&
+                loopJob?.isActive != true &&
+                preferences.value.micEnabled &&
+                hasMicPermission()
+            ) {
+                scope.launch {
+                    delay(400L)
+                    if (_continuousConversation.value &&
+                        loopJob?.isActive != true &&
+                        !recognizer.isBusy &&
+                        _pendingConfirmation.value == null
+                    ) {
+                        listenNow()
+                    }
+                }
+            }
+        }
         scope.launch {
             container.ttsEngine.isSpeaking.collect { speaking ->
                 if (speaking && _phase.value != AssistantPhase.LISTENING) {
@@ -272,13 +301,13 @@ class AssistantController(
             }
 
             val prefs = container.preferencesRepository.preferences.first()
-            val cloudReady = FirebaseApp.getApps(appContext).isNotEmpty()
+            val cloudReady = container.aiRepository.isConfigured
             if (!prefs.offlineOnlyMode && cloudReady && container.deviceControlManager.isOnline()) {
                 runGeminiAgent(cleaned, alternatives)
             } else {
                 val reason = when {
                     prefs.offlineOnlyMode -> "وضع عدم الاتصال مفعّل، فما اتصلت بـ Gemini."
-                    !cloudReady -> "Gemini لسا مو مربوط: ملف google-services.json ناقص من التطبيق."
+                    !cloudReady -> "Gemini لسا مو مربوط: مفتاح GEMINI_API_KEY غير مضاف في هذه النسخة."
                     else -> "ما في اتصال بالإنترنت هلأ."
                 }
                 runLocally(cleaned, orReply = reason)
@@ -287,7 +316,11 @@ class AssistantController(
     }
 
     /** Runs the offline parser. It acts immediately, so call it only when Gemini is not going to act. */
-    private suspend fun runLocally(text: String, orReply: String) {
+    private suspend fun runLocally(
+        text: String,
+        orReply: String,
+        orSource: ProcessingSource = ProcessingSource.LOCAL_OFFLINE
+    ) {
         val result = container.localCommandEngine.tryHandle(text)
         val sensitive = result is LocalCommandResult.NeedsConfirmation ||
             result is LocalCommandResult.ShowNotesRequest ||
@@ -295,7 +328,7 @@ class AssistantController(
                 (result.auditCategory == "قراءة الإشعارات" || result.auditCategory == "إمكانية الوصول"))
         when {
             sensitive && isDeviceLocked() -> say(LOCKED_REPLY, ProcessingSource.DEVICE_ACTION)
-            result is LocalCommandResult.NotHandled -> say(orReply, ProcessingSource.LOCAL_OFFLINE)
+            result is LocalCommandResult.NotHandled -> say(orReply, orSource)
             result is LocalCommandResult.Handled && result.auditCategory in ACTIVITY_CATEGORIES &&
                 !canOpenActivities() -> say(BACKGROUND_LAUNCH_HINT, ProcessingSource.DEVICE_ACTION)
             else -> applyLocalResult(result)
@@ -304,32 +337,108 @@ class AssistantController(
 
     private suspend fun runGeminiAgent(userText: String, alternatives: List<String>) {
         _phase.value = AssistantPhase.THINKING
+        _geminiState.value = GeminiConnectionState.Checking
+        val startMs = System.currentTimeMillis()
         val dm = container.deviceControlManager
         val deviceContext = "البطارية ${dm.getBatteryInfo().percent}%، الصوت ${dm.getVolumePercent()}%، السطوع ${dm.getBrightnessPercent()}%، وضع الرنين ${dm.getRingerModeLabel()}، الفلاش ${if (dm.isFlashlightOn()) "شغال" else "مطفي"}، إمكانية الوصول ${if (AccessibilityBridge.isConnected.value) "مفعلة" else "معطلة"}، قراءة الإشعارات ${if (NotificationStore.isListenerConnected.value) "مفعلة" else "معطلة"}."
+        val screenContext = if (AccessibilityBridge.isConnected.value &&
+            !isDeviceLocked() &&
+            shouldAttachScreenContext(userText)
+        ) {
+            AccessibilityBridge.readVisibleScreenSummary()
+        } else null
+        val promptText = if (alternatives.isNotEmpty()) {
+            "$userText\n(بدائل صوتية محتملة: ${alternatives.joinToString(" | ")})"
+        } else {
+            userText
+        }
 
         val decision = try {
-            container.aiRepository.decideAgentAction(
-                userText = userText,
-                alternatives = alternatives,
+            container.aiRepository.decideMultiAction(
+                userText = promptText,
                 recentHistory = container.repository.messages.first(),
-                deviceContextSummary = deviceContext
+                deviceContextSummary = deviceContext,
+                screenContext = screenContext
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini agent failed, trying offline parser", e)
-            container.repository.logAudit("خطأ سحابي", e.localizedMessage ?: "فشل الطلب", isCloudCall = true)
-            runLocally(userText, orReply = "تعذر الاتصال بـ Gemini هلأ، جرب مرة تانية.")
-            _phase.value = idlePhase()
+            val errDetail = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            _geminiState.value = GeminiConnectionState.Error(errDetail)
+            container.repository.logAudit("خطأ سحابي", errDetail, isCloudCall = true)
+            runLocally(
+                text = userText,
+                orReply = "تعذر الاتصال بمحرك Gemini حالياً ($errDetail). جرب مرة تانية.",
+                orSource = ProcessingSource.ERROR
+            )
+            _phase.value = AssistantPhase.ERROR
             return
         }
 
-        if (decision.action in LOCKED_BLOCKED_ACTIONS && isDeviceLocked()) {
-            say(LOCKED_REPLY, ProcessingSource.DEVICE_ACTION)
-        } else {
-            executeAgentDecision(decision)
-        }
+        val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        _geminiState.value = GeminiConnectionState.Connected(latencyMs, decision.replyAr.take(60))
+        executeAgentDecision(decision)
+        _lastActionTimestamp.value = System.currentTimeMillis()
         _phase.value = idlePhase()
+    }
+
+    private fun shouldAttachScreenContext(text: String): Boolean {
+        val keywords = listOf("شاش", "شايف", "مكتوب", "اكبس", "اضغط", "زر", "هون", "تطبيق", "رساله", "اقرا", "اقرأ", "شو هاد")
+        val lower = text.lowercase()
+        return keywords.any { it in lower }
+    }
+
+    fun toggleContinuousConversation() {
+        val next = !_continuousConversation.value
+        _continuousConversation.value = next
+        notice.value = if (next) {
+            "تم تفعيل الحوار المتواصل: رح أسمعك تلقائياً بعد ما خلص حكي."
+        } else {
+            "تم إيقاف الحوار المتواصل."
+        }
+    }
+
+    fun testGeminiConnection() {
+        scope.launch {
+            val prefs = container.preferencesRepository.preferences.first()
+            if (prefs.offlineOnlyMode) {
+                _geminiState.value = GeminiConnectionState.OfflineBlocked("وضع عدم الاتصال مفعّل")
+                notice.value = "طفي وضع عدم الاتصال من الخصوصية أولاً لتفحص Gemini."
+                return@launch
+            }
+            if (!container.aiRepository.isConfigured) {
+                val msg = "مفتاح GEMINI_API_KEY غير مضاف في هذه النسخة (أضفه في Secrets ثم أعد البناء)."
+                _geminiState.value = GeminiConnectionState.Error(msg)
+                notice.value = msg
+                return@launch
+            }
+            if (!container.deviceControlManager.isOnline()) {
+                _geminiState.value = GeminiConnectionState.OfflineBlocked("لا يوجد إنترنت")
+                notice.value = "ما في اتصال بالإنترنت حالياً."
+                return@launch
+            }
+            _geminiState.value = GeminiConnectionState.Checking
+            try {
+                val (latencyMs, reply) = container.aiRepository.testLiveConnection()
+                _geminiState.value = GeminiConnectionState.Connected(latencyMs, reply)
+                container.repository.addMessage(
+                    MessageSender.SANAN,
+                    "$reply (تم التحقق من اتصال Gemini خلال $latencyMs مللي ثانية)",
+                    ProcessingSource.CLOUD_GEMINI
+                )
+                container.repository.logAudit("فحص Gemini", "متصل خلال ${latencyMs}ms", isCloudCall = true)
+                speakIfEnabled(reply)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Gemini live ping failed", e)
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                _geminiState.value = GeminiConnectionState.Error(msg)
+                notice.value = "فشل الاتصال بـ Gemini: $msg"
+                container.repository.logAudit("خطأ فحص Gemini", msg, isCloudCall = true)
+            }
+        }
     }
 
     private suspend fun say(text: String, source: ProcessingSource) {
@@ -339,222 +448,126 @@ class AssistantController(
 
     private suspend fun executeAgentDecision(decision: AiAgentDecision) {
         val dm = container.deviceControlManager
-        var finalReply = decision.replyAr
-        var source = ProcessingSource.CLOUD_GEMINI
-        var auditCat = "Gemini ذكي"
-        var auditDetail = decision.action.name
+        val notesAndOverrides = mutableListOf<String>()
+        var executedAnyDeviceAction = false
 
-        when (decision.action) {
-            AiAgentAction.CHAT -> Unit
-
-            AiAgentAction.FLASHLIGHT_ON -> {
-                val res = dm.setFlashlight(true)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
+        for (step in decision.steps) {
+            if (step.action in LOCKED_BLOCKED_ACTIONS && isDeviceLocked()) {
+                notesAndOverrides.add(LOCKED_REPLY)
+                executedAnyDeviceAction = true
+                continue
             }
-            AiAgentAction.FLASHLIGHT_OFF -> {
-                val res = dm.setFlashlight(false)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
+            if (step.action in ACTIVITY_ACTIONS && !canOpenActivities()) {
+                notesAndOverrides.add(BACKGROUND_LAUNCH_HINT)
+                executedAnyDeviceAction = true
+                continue
             }
-            AiAgentAction.VOLUME_UP -> {
-                dm.adjustVolume(AudioManager.ADJUST_RAISE)
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.VOLUME_DOWN -> {
-                dm.adjustVolume(AudioManager.ADJUST_LOWER)
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.VOLUME_MUTE -> {
-                dm.adjustVolume(AudioManager.ADJUST_MUTE)
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SET_VOLUME_PERCENT -> {
-                if (decision.numberValue in 0..100) {
-                    dm.setVolumePercent(decision.numberValue)
-                    source = ProcessingSource.DEVICE_ACTION
-                }
-            }
-            AiAgentAction.SET_BRIGHTNESS -> {
-                val pct = if (decision.numberValue in 1..100) decision.numberValue else 40
-                val res = dm.setBrightnessPercent(pct)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SET_RINGER_NORMAL -> {
-                val res = dm.setRingerMode(AudioManager.RINGER_MODE_NORMAL)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SET_RINGER_VIBRATE -> {
-                val res = dm.setRingerMode(AudioManager.RINGER_MODE_VIBRATE)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SET_RINGER_SILENT -> {
-                val res = dm.setRingerMode(AudioManager.RINGER_MODE_SILENT)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.LAUNCH_APP -> {
-                val res = dm.launchAppByKeyword(decision.targetText)
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
-                auditDetail = "فتح تطبيق: ${decision.targetText}"
-            }
-            AiAgentAction.OPEN_CAMERA -> {
-                val res = dm.openCamera()
-                finalReply = res.getOrElse { it.message ?: finalReply }
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.OPEN_SETTINGS -> {
-                dm.openSettingsScreen(android.provider.Settings.ACTION_SETTINGS)
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.OPEN_WIFI_PANEL -> {
-                dm.openWifiPanel()
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.OPEN_BLUETOOTH -> {
-                dm.openBluetoothSettings()
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SET_ALARM -> {
-                val hour = if (decision.numberValue in 0..23) decision.numberValue else 7
-                val min = decision.minuteValue.coerceIn(0, 59)
-                val ok = dm.setAlarm(hour, min)
-                if (!ok) finalReply = "ما قدرت أفتح تطبيق المنبه على جهازك."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SET_TIMER -> {
-                val seconds = if (decision.numberValue >= 10) decision.numberValue else 60
-                val ok = dm.setTimer(seconds)
-                if (!ok) finalReply = "ما قدرت أفتح المؤقت على جهازك."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.WEB_SEARCH -> {
-                if (decision.targetText.isNotBlank()) dm.webSearch(decision.targetText)
-                source = ProcessingSource.DEVICE_ACTION
-                auditDetail = "بحث ويب: ${decision.targetText}"
-            }
-            AiAgentAction.BATTERY_STATUS -> {
-                val b = dm.getBatteryInfo()
-                finalReply = "البطارية عندك ${b.percent} بالمية${if (b.isCharging) " وعم يشحن" else ""}."
-            }
-            AiAgentAction.TIME_NOW -> {
-                val t = SimpleDateFormat("hh:mm a", Locale.forLanguageTag("ar-SY")).format(Date())
-                finalReply = "الساعة هلأ $t."
-            }
-            AiAgentAction.DATE_TODAY -> {
-                val d = SimpleDateFormat("EEEE، d MMMM yyyy", Locale.forLanguageTag("ar-SY")).format(Date())
-                finalReply = "اليوم $d."
-            }
-            AiAgentAction.SAVE_NOTE -> {
-                if (decision.targetText.isNotBlank()) {
-                    container.repository.addNote(decision.targetText)
-                }
-                auditCat = "ملاحظة محلية"
-                auditDetail = decision.targetText
-            }
-            AiAgentAction.SHOW_NOTES -> {
-                val active = container.repository.notes.first().filterNot { it.isDone }
-                finalReply = if (active.isEmpty()) "ما عندك ملاحظات محفوظة هلأ."
-                else "ملاحظاتك: " + active.take(4).joinToString("، ") { it.content }
-            }
-            AiAgentAction.READ_NOTIFICATIONS -> {
-                finalReply = buildNotificationsSpeech()
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.READ_SCREEN -> {
-                finalReply = AccessibilityBridge.readVisibleScreenSummary()
-                    ?: "فعّلي خدمة إمكانية الوصول أولاً لأقدر اقرأ الشاشة."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_CLICK_TEXT -> {
-                val ok = if (AccessibilityBridge.isConnected.value) {
-                    AccessibilityBridge.clickByText(decision.targetText)
-                } else false
-                finalReply = when {
-                    !AccessibilityBridge.isConnected.value -> "لازم تفعّلي إذن إمكانية الوصول من تبويب الخصوصية لأقدر أكبس عالأزرار."
-                    ok -> finalReply
-                    else -> "ما لقيت زر باسم «${decision.targetText}» ظاهر عالشاشة هلأ."
-                }
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_SCROLL_DOWN -> {
-                val ok = AccessibilityBridge.scroll(forward = true)
-                if (!ok) finalReply = "تحتاج تفعيل خدمة إمكانية الوصول للتمرير."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_SCROLL_UP -> {
-                val ok = AccessibilityBridge.scroll(forward = false)
-                if (!ok) finalReply = "تحتاج تفعيل خدمة إمكانية الوصول للتمرير."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_BACK -> {
-                val ok = AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                if (!ok) finalReply = "فعّلي خدمة إمكانية الوصول لتنفيذ الرجوع."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_HOME -> {
-                val ok = AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-                if (!ok) finalReply = "فعّلي خدمة إمكانية الوصول لتنفيذ الرئيسية."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_RECENTS -> {
-                val ok = AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
-                if (!ok) finalReply = "فعّلي خدمة إمكانية الوصول لعرض التطبيقات المفتوحة."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_NOTIFICATIONS -> {
-                val ok = AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
-                if (!ok) finalReply = "فعّلي خدمة إمكانية الوصول لفتح شريط الإشعارات."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SCREEN_QUICK_SETTINGS -> {
-                val ok = AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS)
-                if (!ok) finalReply = "فعّلي خدمة إمكانية الوصول لفتح الإعدادات السريعة."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.LOCK_SCREEN -> {
-                val ok = AccessibilityBridge.lockScreen()
-                if (!ok) finalReply = "لقفل الشاشة، فعّلي خدمة إمكانية الوصول لسنان (أندرويد 9 فأعلى)."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.TAKE_SCREENSHOT -> {
-                val ok = AccessibilityBridge.takeScreenshot()
-                if (!ok) finalReply = "لأخذ لقطة شاشة، فعّلي خدمة إمكانية الوصول لسنان."
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.CALL_CONTACT -> {
-                finalReply = triggerContactConfirmation(decision.targetText, PendingActionType.CALL, "")
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SEND_SMS_CONTACT -> {
-                finalReply = triggerContactConfirmation(decision.targetText, PendingActionType.SMS, decision.messageBody)
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.SEND_WHATSAPP_CONTACT -> {
-                finalReply = triggerContactConfirmation(decision.targetText, PendingActionType.WHATSAPP, decision.messageBody)
-                source = ProcessingSource.DEVICE_ACTION
-            }
-            AiAgentAction.DISABLE_MIC -> {
-                setMicEnabled(false)
-                source = ProcessingSource.LOCAL_OFFLINE
-            }
-            AiAgentAction.ENABLE_OFFLINE_MODE -> {
-                setOfflineOnlyMode(true)
-                source = ProcessingSource.LOCAL_OFFLINE
+            val stepOverride = executeSingleStep(step, dm)
+            executedAnyDeviceAction = true
+            if (!stepOverride.isNullOrBlank()) {
+                notesAndOverrides.add(stepOverride)
             }
         }
 
-        if (decision.action in ACTIVITY_ACTIONS && !canOpenActivities()) {
-            finalReply = BACKGROUND_LAUNCH_HINT
+        val finalReply = if (notesAndOverrides.isEmpty()) {
+            decision.replyAr
+        } else {
+            (listOf(decision.replyAr) + notesAndOverrides).joinToString(separator = " • ")
+        }
+        val source = if (executedAnyDeviceAction) ProcessingSource.DEVICE_ACTION else ProcessingSource.CLOUD_GEMINI
+        val detail = if (decision.steps.isEmpty()) {
+            "محادثة ذكية"
+        } else {
+            decision.steps.joinToString("+") { it.action.name }
         }
 
         container.repository.addMessage(MessageSender.SANAN, finalReply, source)
-        container.repository.logAudit(auditCat, auditDetail, isCloudCall = true)
+        container.repository.logAudit("Gemini ذكي", detail, isCloudCall = true)
         speakIfEnabled(finalReply)
+    }
+
+    private suspend fun executeSingleStep(
+        step: AiAgentStep,
+        dm: DeviceControlManager
+    ): String? {
+        return when (step.action) {
+            AiAgentAction.CHAT -> null
+            AiAgentAction.FLASHLIGHT_ON -> dm.setFlashlight(true).exceptionOrNull()?.message
+            AiAgentAction.FLASHLIGHT_OFF -> dm.setFlashlight(false).exceptionOrNull()?.message
+            AiAgentAction.VOLUME_UP -> { dm.adjustVolume(AudioManager.ADJUST_RAISE); null }
+            AiAgentAction.VOLUME_DOWN -> { dm.adjustVolume(AudioManager.ADJUST_LOWER); null }
+            AiAgentAction.VOLUME_MUTE -> { dm.adjustVolume(AudioManager.ADJUST_MUTE); null }
+            AiAgentAction.SET_VOLUME_PERCENT -> {
+                if (step.numberValue in 0..100) dm.setVolumePercent(step.numberValue)
+                null
+            }
+            AiAgentAction.SET_BRIGHTNESS -> {
+                val pct = if (step.numberValue in 1..100) step.numberValue else 40
+                dm.setBrightnessPercent(pct).exceptionOrNull()?.message
+            }
+            AiAgentAction.SET_RINGER_NORMAL -> dm.setRingerMode(AudioManager.RINGER_MODE_NORMAL).exceptionOrNull()?.message
+            AiAgentAction.SET_RINGER_VIBRATE -> dm.setRingerMode(AudioManager.RINGER_MODE_VIBRATE).exceptionOrNull()?.message
+            AiAgentAction.SET_RINGER_SILENT -> dm.setRingerMode(AudioManager.RINGER_MODE_SILENT).exceptionOrNull()?.message
+            AiAgentAction.LAUNCH_APP -> dm.launchAppByKeyword(step.targetText).exceptionOrNull()?.message
+            AiAgentAction.OPEN_CAMERA -> dm.openCamera().exceptionOrNull()?.message
+            AiAgentAction.OPEN_SETTINGS -> { dm.openSettingsScreen(Settings.ACTION_SETTINGS); null }
+            AiAgentAction.OPEN_WIFI_PANEL -> { dm.openWifiPanel(); null }
+            AiAgentAction.OPEN_BLUETOOTH -> { dm.openBluetoothSettings(); null }
+            AiAgentAction.SET_ALARM -> {
+                val hour = if (step.numberValue in 0..23) step.numberValue else 7
+                val min = step.minuteValue.coerceIn(0, 59)
+                if (!dm.setAlarm(hour, min)) "ما قدرت أفتح تطبيق المنبه على جهازك." else null
+            }
+            AiAgentAction.SET_TIMER -> {
+                val seconds = if (step.numberValue >= 10) step.numberValue else 60
+                if (!dm.setTimer(seconds)) "ما قدرت أفتح المؤقت على جهازك." else null
+            }
+            AiAgentAction.WEB_SEARCH -> {
+                if (step.targetText.isNotBlank()) dm.webSearch(step.targetText)
+                null
+            }
+            AiAgentAction.BATTERY_STATUS -> {
+                val b = dm.getBatteryInfo()
+                "البطارية ${b.percent}%${if (b.isCharging) " (يشحن)" else ""}"
+            }
+            AiAgentAction.TIME_NOW -> {
+                "الساعة الآن " + SimpleDateFormat("hh:mm a", Locale.forLanguageTag("ar-SY")).format(Date())
+            }
+            AiAgentAction.DATE_TODAY -> {
+                "اليوم " + SimpleDateFormat("EEEE، d MMMM yyyy", Locale.forLanguageTag("ar-SY")).format(Date())
+            }
+            AiAgentAction.SAVE_NOTE -> {
+                if (step.targetText.isNotBlank()) container.repository.addNote(step.targetText)
+                null
+            }
+            AiAgentAction.SHOW_NOTES -> {
+                val active = container.repository.notes.first().filterNot { it.isDone }
+                if (active.isEmpty()) "ما عندك ملاحظات محفوظة."
+                else "ملاحظاتك: " + active.take(4).joinToString("، ") { it.content }
+            }
+            AiAgentAction.READ_NOTIFICATIONS -> buildNotificationsSpeech()
+            AiAgentAction.READ_SCREEN -> AccessibilityBridge.readVisibleScreenSummary()
+                ?: "فعّلي خدمة إمكانية الوصول أولاً لأقدر اقرأ الشاشة."
+            AiAgentAction.SCREEN_CLICK_TEXT -> {
+                if (!AccessibilityBridge.isConnected.value) "فعّلي إذن إمكانية الوصول للنقر على الأزرار."
+                else if (AccessibilityBridge.clickByText(step.targetText)) null
+                else "ما لقيت زر «${step.targetText}» ظاهر عالشاشة."
+            }
+            AiAgentAction.SCREEN_SCROLL_DOWN -> if (!AccessibilityBridge.scroll(true)) "تحتاج تفعيل إمكانية الوصول للتمرير." else null
+            AiAgentAction.SCREEN_SCROLL_UP -> if (!AccessibilityBridge.scroll(false)) "تحتاج تفعيل إمكانية الوصول للتمرير." else null
+            AiAgentAction.SCREEN_BACK -> if (!AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) "فعّلي إمكانية الوصول للرجوع." else null
+            AiAgentAction.SCREEN_HOME -> if (!AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)) "فعّلي إمكانية الوصول للرئيسية." else null
+            AiAgentAction.SCREEN_RECENTS -> if (!AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)) "فعّلي إمكانية الوصول للتطبيقات المفتوحة." else null
+            AiAgentAction.SCREEN_NOTIFICATIONS -> if (!AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)) "فعّلي إمكانية الوصول لشريط الإشعارات." else null
+            AiAgentAction.SCREEN_QUICK_SETTINGS -> if (!AccessibilityBridge.performGlobalAction(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS)) "فعّلي إمكانية الوصول للإعدادات السريعة." else null
+            AiAgentAction.LOCK_SCREEN -> if (!AccessibilityBridge.lockScreen()) "فعّلي إمكانية الوصول لقفل الشاشة." else null
+            AiAgentAction.TAKE_SCREENSHOT -> if (!AccessibilityBridge.takeScreenshot()) "فعّلي إمكانية الوصول لأخذ لقطة شاشة." else null
+            AiAgentAction.CALL_CONTACT -> triggerContactConfirmation(step.targetText, PendingActionType.CALL, "")
+            AiAgentAction.SEND_SMS_CONTACT -> triggerContactConfirmation(step.targetText, PendingActionType.SMS, step.messageBody)
+            AiAgentAction.SEND_WHATSAPP_CONTACT -> triggerContactConfirmation(step.targetText, PendingActionType.WHATSAPP, step.messageBody)
+            AiAgentAction.DISABLE_MIC -> { setMicEnabled(false); null }
+            AiAgentAction.ENABLE_OFFLINE_MODE -> { setOfflineOnlyMode(true); null }
+        }
     }
 
     private fun triggerContactConfirmation(name: String, type: PendingActionType, body: String): String {
@@ -579,7 +592,8 @@ class AssistantController(
                 val src = if (local.isDeviceAction) ProcessingSource.DEVICE_ACTION else ProcessingSource.LOCAL_OFFLINE
                 container.repository.addMessage(MessageSender.SANAN, local.replyAr, src)
                 container.repository.logAudit(local.auditCategory, local.auditDetail, isCloudCall = false)
-                        speakIfEnabled(local.replyAr)
+                _lastActionTimestamp.value = System.currentTimeMillis()
+                speakIfEnabled(local.replyAr)
             }
             is LocalCommandResult.NeedsConfirmation -> {
                 _pendingConfirmation.value = local.confirmation

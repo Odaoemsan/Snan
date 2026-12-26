@@ -81,6 +81,8 @@ fun SananApp(viewModel: SananViewModel) {
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
     val transientNotice by viewModel.transientNotice.collectAsStateWithLifecycle()
     val lastForegroundPkg by viewModel.lastForegroundPackage.collectAsStateWithLifecycle()
+    val geminiState by viewModel.geminiState.collectAsStateWithLifecycle()
+    val continuousConversation by viewModel.continuousConversation.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -246,8 +248,12 @@ fun SananApp(viewModel: SananViewModel) {
                             partialTranscript = partialTranscript,
                             messages = messages,
                             micEnabled = prefs.micEnabled,
+                            geminiState = geminiState,
+                            continuousConversation = continuousConversation,
                             onOrbClick = handleMicAction,
                             onWakeWordTest = viewModel::simulateWakeWordTest,
+                            onTestGemini = viewModel::testGeminiConnection,
+                            onToggleContinuous = viewModel::toggleContinuousConversation,
                             onSendText = viewModel::submitUserText,
                             onStopSpeaking = viewModel::stopSpeaking,
                             modifier = Modifier.weight(1f)

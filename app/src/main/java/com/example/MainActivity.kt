@@ -10,7 +10,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.example.core.AppContainer
-import com.example.core.configureAppCheck
 import com.example.services.SananForegroundService
 import com.example.ui.SananApp
 import com.example.ui.SananViewModel
@@ -23,9 +22,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // CRITICAL: Configure App Check with launch intent BEFORE Compose UI, ViewModels, or Firebase calls.
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
 

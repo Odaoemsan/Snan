@@ -66,6 +66,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.model.AssistantPhase
 import com.example.core.model.ChatMessage
+import com.example.core.model.GeminiConnectionState
 import com.example.core.model.MessageSender
 import com.example.core.model.ProcessingSource
 import com.example.ui.components.SananOrb
@@ -82,12 +83,12 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.SubtleBorder
 
 private val QUICK_PROMPTS = listOf(
-    "الدنيا عتمة، دبريلي ضو",
-    "حط الصوت عالنص",
-    "وطّي السطوع شوي",
-    "عندي اجتماع، صامت",
-    "خد لقطة شاشة",
-    "احكيلي نكتة شامية"
+    "شغلي الفلاش وارفع الصوت عالنص",
+    "وطّي السطوع وخليه صامت",
+    "احكيلي نكتة شامية حلوة",
+    "شو مكتوب عالشاشة هلأ؟",
+    "تذكر اشتري خبز وحط منبه 7ص",
+    "دورلي بجوجل عن أفضل قهوة"
 )
 
 @Composable
@@ -97,8 +98,12 @@ fun HomeScreen(
     partialTranscript: String,
     messages: List<ChatMessage>,
     micEnabled: Boolean,
+    geminiState: GeminiConnectionState,
+    continuousConversation: Boolean,
     onOrbClick: () -> Unit,
     onWakeWordTest: () -> Unit,
+    onTestGemini: () -> Unit,
+    onToggleContinuous: () -> Unit,
     onSendText: (String) -> Unit,
     onStopSpeaking: () -> Unit,
     modifier: Modifier = Modifier
@@ -189,12 +194,45 @@ fun HomeScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val (geminiLabel, geminiColor) = when (geminiState) {
+                                GeminiConnectionState.Idle -> "فحص Gemini" to AuroraViolet
+                                GeminiConnectionState.Checking -> "جاري الفحص..." to LuminousCyan
+                                is GeminiConnectionState.Connected -> "Gemini متصل (${geminiState.latencyMs}ms)" to MintEmerald
+                                is GeminiConnectionState.OfflineBlocked -> "وضع محلي" to DamascusAmber
+                                is GeminiConnectionState.Error -> "إعادة فحص Gemini" to CrimsonLive
+                            }
                             AssistChip(
-                                onClick = onWakeWordTest,
-                                label = { Text("اختبار «يا سنان»", style = MaterialTheme.typography.labelSmall) },
+                                onClick = onTestGemini,
+                                label = { Text(geminiLabel, style = MaterialTheme.typography.labelSmall) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                colors = AssistChipDefaults.assistChipColors(
+                                    containerColor = ElevatedGlass.copy(alpha = 0.88f),
+                                    labelColor = geminiColor,
+                                    leadingIconContentColor = geminiColor
+                                ),
+                                border = BorderStroke(1.dp, geminiColor.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("test_gemini_chip")
+                            )
+                            AssistChip(
+                                onClick = onToggleContinuous,
+                                label = {
+                                    Text(
+                                        if (continuousConversation) "حوار متواصل: شغّال" else "حوار متواصل",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Rounded.RecordVoiceOver,
@@ -203,14 +241,17 @@ fun HomeScreen(
                                     )
                                 },
                                 colors = AssistChipDefaults.assistChipColors(
-                                    containerColor = ElevatedGlass.copy(alpha = 0.85f),
-                                    labelColor = DamascusAmber,
-                                    leadingIconContentColor = DamascusAmber
+                                    containerColor = if (continuousConversation) DeepCyanContainer else ElevatedGlass.copy(alpha = 0.85f),
+                                    labelColor = if (continuousConversation) LuminousCyan else DamascusAmber,
+                                    leadingIconContentColor = if (continuousConversation) LuminousCyan else DamascusAmber
                                 ),
-                                border = BorderStroke(1.dp, DamascusAmber.copy(alpha = 0.45f)),
+                                border = BorderStroke(
+                                    1.dp,
+                                    (if (continuousConversation) LuminousCyan else DamascusAmber).copy(alpha = 0.5f)
+                                ),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
-                                    .testTag("wake_word_test_chip")
+                                    .testTag("continuous_conversation_chip")
                             )
                             if (phase == AssistantPhase.SPEAKING) {
                                 AssistChip(
@@ -225,6 +266,19 @@ fun HomeScreen(
                                         leadingIconContentColor = CrimsonLive
                                     ),
                                     modifier = Modifier.heightIn(min = 48.dp)
+                                )
+                            } else {
+                                AssistChip(
+                                    onClick = onWakeWordTest,
+                                    label = { Text("«يا سنان»", style = MaterialTheme.typography.labelSmall) },
+                                    colors = AssistChipDefaults.assistChipColors(
+                                        containerColor = ElevatedGlass.copy(alpha = 0.8f),
+                                        labelColor = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    border = BorderStroke(1.dp, SubtleBorder),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("wake_word_test_chip")
                                 )
                             }
                         }

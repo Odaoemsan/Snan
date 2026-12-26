@@ -5,6 +5,7 @@ import android.accessibilityservice.AccessibilityService
 import android.app.Application
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,6 +13,7 @@ import com.example.core.AppContainer
 import com.example.core.model.AssistantPhase
 import com.example.core.model.ChatMessage
 import com.example.core.model.ContactMatch
+import com.example.core.model.GeminiConnectionState
 import com.example.core.model.LaunchableApp
 import com.example.core.model.MessageSender
 import com.example.core.model.NoteItem
@@ -42,7 +44,6 @@ class SananViewModel(
 ) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
-
     private val controller = container.controller
 
     val messages: StateFlow<List<ChatMessage>> = container.repository.messages
@@ -55,14 +56,15 @@ class SananViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val preferences: StateFlow<UserPreferences> = controller.preferences
+    val phase: StateFlow<AssistantPhase> = controller.phase
+    val pendingConfirmation: StateFlow<PendingConfirmation?> = controller.pendingConfirmation
+    val geminiState: StateFlow<GeminiConnectionState> = controller.geminiState
+    val continuousConversation: StateFlow<Boolean> = controller.continuousConversation
 
     val notifications: StateFlow<List<NotificationSummary>> = NotificationStore.notifications
     val lastForegroundPackage: StateFlow<String> = AccessibilityBridge.lastPackage
     val partialTranscript: StateFlow<String> = controller.recognizer.partialText
     val rmsLevel: StateFlow<Float> = controller.recognizer.rmsLevel
-
-    val phase: StateFlow<AssistantPhase> = controller.phase
-    val pendingConfirmation: StateFlow<PendingConfirmation?> = controller.pendingConfirmation
 
     private val _contactResults = MutableStateFlow<List<ContactMatch>>(emptyList())
     val contactResults: StateFlow<List<ContactMatch>> = _contactResults.asStateFlow()
@@ -70,7 +72,7 @@ class SananViewModel(
     private val _launchableApps = MutableStateFlow<List<LaunchableApp>>(emptyList())
     val launchableApps: StateFlow<List<LaunchableApp>> = _launchableApps.asStateFlow()
 
-    private val _transientNotice = controller.notice
+    private val _transientNotice = MutableStateFlow<String?>(null)
     val transientNotice: StateFlow<String?> = _transientNotice.asStateFlow()
 
     private val _systemStatus = MutableStateFlow(SystemStatus())
@@ -79,13 +81,26 @@ class SananViewModel(
     init {
         refreshSystemStatus()
         loadApps()
-        observeVoiceState()
+        observeSharedState()
         seedWelcomeIfEmpty()
-        // Commands run in the controller; refresh device readings after each reply.
-        viewModelScope.launch { container.repository.messages.collect { refreshSystemStatus() } }
     }
 
-    private fun observeVoiceState() {
+    private fun observeSharedState() {
+        viewModelScope.launch {
+            controller.notice.collect { msg ->
+                if (!msg.isNullOrBlank()) {
+                    _transientNotice.value = msg
+                    controller.notice.value = null
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            controller.lastActionTimestamp.collect { ts ->
+                if (ts > 0L) refreshSystemStatus()
+            }
+        }
+
         viewModelScope.launch {
             combine(
                 container.ttsEngine.isReady,
@@ -93,12 +108,12 @@ class SananViewModel(
                 container.ttsEngine.availableArabicVoices
             ) { ready, label, voices ->
                 Triple(ready, label, voices)
-            }.collect { ttsInfo ->
+            }.collect { (ready, label, voices) ->
                 _systemStatus.update {
                     it.copy(
-                        ttsReady = ttsInfo.first,
-                        activeVoiceLabel = ttsInfo.second,
-                        activeArabicVoices = ttsInfo.third
+                        ttsReady = ready,
+                        activeVoiceLabel = label,
+                        activeArabicVoices = voices
                     )
                 }
             }
@@ -165,7 +180,7 @@ class SananViewModel(
                 notificationListenerEnabled = NotificationStore.isListenerConnected.value,
                 accessibilityEnabled = AccessibilityBridge.isConnected.value,
                 batteryOptIgnored = dm.isIgnoringBatteryOptimizations(),
-                overlayGranted = android.provider.Settings.canDrawOverlays(appContext),
+                overlayGranted = Settings.canDrawOverlays(appContext),
                 writeSettingsGranted = dm.canWriteSettings(),
                 dndPolicyGranted = dm.hasDndPolicyAccess(),
                 isOnline = dm.isOnline(),
@@ -186,9 +201,28 @@ class SananViewModel(
         _transientNotice.value = null
     }
 
+    fun restoreBackgroundListening() {
+        refreshSystemStatus()
+        viewModelScope.launch {
+            val prefs = container.preferencesRepository.preferences.first()
+            val micOk = ContextCompat.checkSelfPermission(
+                appContext, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (prefs.foregroundServiceEnabled &&
+                prefs.micEnabled &&
+                micOk &&
+                !ServiceStateBus.isRunning.value
+            ) {
+                runCatching { SananForegroundService.start(appContext) }
+            }
+        }
+    }
+
     fun triggerLockScreenWakeListen() {
         refreshSystemStatus()
-        controller.listenNow()
+        if (preferences.value.micEnabled && _systemStatus.value.micPermissionGranted) {
+            controller.listenNow()
+        }
     }
 
     fun toggleListening() {
@@ -206,6 +240,9 @@ class SananViewModel(
 
     fun simulateWakeWordTest() {
         ServiceStateBus.recordWakeWordHit()
+        viewModelScope.launch {
+            container.repository.logAudit("كلمة النداء", "تم اختبار النداء المحلي: يا سنان")
+        }
         controller.greetAfterWakeWord()
     }
 
@@ -214,9 +251,17 @@ class SananViewModel(
         controller.submitUserText(rawText)
     }
 
+    fun toggleContinuousConversation() {
+        controller.toggleContinuousConversation()
+    }
+
+    fun testGeminiConnection() {
+        refreshSystemStatus()
+        controller.testGeminiConnection()
+    }
+
     // Contact Confirmation Workflows
     fun confirmPendingAction(editedBody: String) = controller.confirmPendingAction(editedBody)
-
     fun cancelPendingAction() = controller.cancelPendingAction()
 
     fun searchContacts(query: String) {
@@ -282,11 +327,11 @@ class SananViewModel(
     fun openBluetoothSettings() = container.deviceControlManager.openBluetoothSettings()
     fun openAccessibilitySettings() = container.deviceControlManager.openAccessibilitySettings()
     fun openNotificationListenerSettings() = container.deviceControlManager.openNotificationListenerSettings()
+    fun openOverlaySettings() = container.deviceControlManager.openOverlaySettings()
     fun requestIgnoreBatteryOpt() = container.deviceControlManager.requestIgnoreBatteryOptimizations()
     fun openWriteSettings() = container.deviceControlManager.openWriteSettingsScreen()
     fun openDndPolicySettings() = container.deviceControlManager.openDndPolicySettings()
     fun openVoiceInputSettings() = container.deviceControlManager.openVoiceInputSettings()
-    fun openOverlaySettings() = container.deviceControlManager.openOverlaySettings()
 
     fun setQuickAlarm(hour: Int, minute: Int) {
         val ok = container.deviceControlManager.setAlarm(hour, minute)
@@ -300,7 +345,7 @@ class SananViewModel(
         viewModelScope.launch {
             container.repository.logAudit("إمكانية الوصول", "قراءة نص الشاشة يدوياً")
             _transientNotice.value = summary.take(160)
-            speakIfEnabled(summary)
+            controller.speakIfEnabled(summary)
         }
     }
 
@@ -328,7 +373,7 @@ class SananViewModel(
         val msg = controller.buildNotificationsSpeech()
         viewModelScope.launch {
             container.repository.logAudit("قراءة الإشعارات", msg.take(60))
-            speakIfEnabled(msg)
+            controller.speakIfEnabled(msg)
             _transientNotice.value = msg
         }
     }
@@ -357,11 +402,18 @@ class SananViewModel(
 
     // Preferences & Privacy
     fun setOfflineOnlyMode(enabled: Boolean) = controller.setOfflineOnlyMode(enabled)
-
     fun setMicEnabled(enabled: Boolean) = controller.setMicEnabled(enabled)
 
-    // "Wake word" and "background service" are one feature: the service is what listens for the word.
-    fun setWakeWordEnabled(enabled: Boolean) = toggleForegroundService(enabled)
+    fun setWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled && !preferences.value.micEnabled) {
+                _transientNotice.value = "فعّلي الميكروفون أولاً لتشغيل كلمة النداء."
+                return@launch
+            }
+            container.preferencesRepository.setWakeWordEnabled(enabled)
+            container.repository.logAudit("كلمة النداء", if (enabled) "تفعيل الاستماع لـ «يا سنان»" else "إيقاف كلمة النداء")
+        }
+    }
 
     fun toggleForegroundService(enable: Boolean) {
         refreshSystemStatus()
@@ -372,25 +424,12 @@ class SananViewModel(
                     return@launch
                 }
                 SananForegroundService.start(appContext)
-                container.repository.logAudit("خدمة الخلفية", "بدء الاستماع المستمر لـ «يا سنان»")
+                container.preferencesRepository.setForegroundServiceEnabled(true)
+                container.repository.logAudit("خدمة الخلفية", "بدء Foreground Service مع WakeLock للشاشة المقفلة")
             } else {
                 SananForegroundService.stop(appContext)
-                container.repository.logAudit("خدمة الخلفية", "إيقاف الاستماع بالخلفية")
-            }
-            container.preferencesRepository.setForegroundServiceEnabled(enable)
-            container.preferencesRepository.setWakeWordEnabled(enable)
-        }
-    }
-
-    /** Android may kill the service; bring it back while the app is visible (required for mic access). */
-    fun restoreBackgroundListening() {
-        viewModelScope.launch {
-            val prefs = container.preferencesRepository.preferences.first()
-            refreshSystemStatus()
-            if (prefs.foregroundServiceEnabled && prefs.micEnabled &&
-                _systemStatus.value.micPermissionGranted && !ServiceStateBus.isRunning.value
-            ) {
-                SananForegroundService.start(appContext)
+                container.preferencesRepository.setForegroundServiceEnabled(false)
+                container.repository.logAudit("خدمة الخلفية", "إيقاف Foreground Service")
             }
         }
     }
@@ -426,6 +465,4 @@ class SananViewModel(
             _transientNotice.value = "تم مسح جميع المحادثات والملاحظات وسجل الخصوصية محلياً."
         }
     }
-
-    private fun speakIfEnabled(text: String) = controller.speakIfEnabled(text)
 }

@@ -168,14 +168,26 @@ enum class AiAgentAction {
     ENABLE_OFFLINE_MODE
 }
 
-data class AiAgentDecision(
+data class AiAgentStep(
     val action: AiAgentAction,
-    val replyAr: String,
     val targetText: String = "",
     val messageBody: String = "",
     val numberValue: Int = -1,
     val minuteValue: Int = 0
 )
+
+data class AiAgentDecision(
+    val replyAr: String,
+    val steps: List<AiAgentStep>
+)
+
+sealed interface GeminiConnectionState {
+    data object Idle : GeminiConnectionState
+    data object Checking : GeminiConnectionState
+    data class Connected(val latencyMs: Long, val sampleReply: String) : GeminiConnectionState
+    data class OfflineBlocked(val reason: String) : GeminiConnectionState
+    data class Error(val message: String) : GeminiConnectionState
+}
 
 @Keep
 data class CapabilityItem(
@@ -199,7 +211,7 @@ val SANAN_CAPABILITIES_MATRIX: List<CapabilityItem> = listOf(
     CapabilityItem(
         titleAr = "المحادثة الذكية باللهجة السورية",
         status = CapabilityStatus.NATIVE_FULL,
-        descriptionAr = "تعتمد على Firebase AI Logic (Gemini) مع تحويل تلقائي لمحرك احتياطي أسرع، وتتوقف فوراً عند تفعيل وضع عدم الاتصال."
+        descriptionAr = "تعتمد على Gemini API بمفتاحك الخاص (GEMINI_API_KEY) مع تحويل تلقائي لمحرك احتياطي أسرع، وتتوقف فوراً عند تفعيل وضع عدم الاتصال."
     ),
     CapabilityItem(
         titleAr = "قراءة الإشعارات والتفاعل مع الشاشة",

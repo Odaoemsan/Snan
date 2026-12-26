@@ -1,5 +1,4 @@
-
-name: Build SANAN APK
+name: Build SANAN Release APK
 
 on:
   workflow_dispatch:
@@ -35,32 +34,47 @@ jobs:
       - name: Install Android SDK
         run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
 
-      - name: Create debug signing key
-        run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-
-      # ملف ربط Firebase/Gemini يُقرأ من سر المستودع حتى لا يُنشر بالكود
-      - name: Add google-services.json
+      - name: Configure Release signing keystore
+        id: signing
         env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          if [ -n "$UPLOAD_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            echo "STORE_PASSWORD=$STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
           else
-            echo "::warning::GOOGLE_SERVICES_JSON secret is missing, Gemini will not work in this APK"
+            echo "::warning::Signing secrets (UPLOAD_KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD) not set; generating temporary release keystore. Updates will require reinstalling until permanent secrets are added."
+            TEMP_PASS="sanan-temp-$(date +%s)"
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -storepass "$TEMP_PASS" \
+              -alias upload \
+              -keypass "$TEMP_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=SANAN AI,O=Personal,C=SY"
+            echo "STORE_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_PASS" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PATH=$GITHUB_WORKSPACE/my-upload-key.jks" >> "$GITHUB_ENV"
           fi
 
-      - name: Build APK
-        shell: bash
-        run: gradle --no-daemon --no-configuration-cache --stacktrace :app:assembleDebug 2>&1 | tee build.log
+      - name: Configure Gemini API key
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
+          else
+            echo "::warning::GEMINI_API_KEY secret is missing; Gemini will report missing key until configured in GitHub Secrets."
+          fi
 
-      # عند الفشل: يعرض أسطر الخطأ المهمة في صفحة التشغيل الرئيسية
+      - name: Build Release APK
+        shell: bash
+        run: gradle --no-daemon --no-configuration-cache --stacktrace :app:assembleRelease 2>&1 | tee build.log
+
       - name: Show errors
         if: failure()
         run: |
@@ -70,9 +84,9 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: SANAN-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: SANAN-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
           retention-days: 14
